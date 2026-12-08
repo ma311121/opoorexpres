@@ -42,7 +42,7 @@ function showExternalFallback(url) {
 /* =========================================================================
    v5.1 — إرسال الأخطاء إلى Sentry (إن كان محمَّلاً) بدون إرسال أخطاء الأعمال المعتادة
    ========================================================================= */
-const _EXPECTED_ERRORS = /(NOT_ENOUGH_SEATS|TRIP_NOT_ACTIVE|TOO_MANY_OPEN_BOOKINGS|PHONE_REQUIRED|USER_NOT_REGISTERED|TRIP_CANCELLED|SEATS_BELOW_BOOKED|INVALID_SEATS|row-level security|CANCEL_REASON_REQUIRED|CANCEL_TOO_LATE|INVALID_TRANSITION|REVIEW_NOT_ALLOWED|REVIEW_TOO_EARLY|JWT expired|Invalid login credentials|duplicate key|NO_SESSION|OWN_TRIP)/i;
+const _EXPECTED_ERRORS = /(NOT_ENOUGH_SEATS|TRIP_NOT_ACTIVE|TOO_MANY_OPEN_BOOKINGS|PHONE_REQUIRED|USER_NOT_REGISTERED|TRIP_CANCELLED|SEATS_BELOW_BOOKED|INVALID_SEATS|row-level security|CANCEL_REASON_REQUIRED|CANCEL_TOO_LATE|INVALID_TRANSITION|REVIEW_NOT_ALLOWED|REVIEW_TOO_EARLY|JWT expired|Invalid login credentials|duplicate key|NO_SESSION|OWN_TRIP|DUPLICATE_PENDING|DUPLICATE_REQUEST|RATE_LIMITED)/i;
 const _reportedAt = {};
 let _hasSession = null;   // null = غير معروف بعد، false = زائر بلا جلسة (رفض الصلاحيات متوقّع ولا يُعدّ عطلاً)
 
@@ -86,7 +86,104 @@ const LOGO_DATA_URI = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAKAAAACgCAI
 const SUPABASE_URL = 'https://yytkkvgepauahwfvyicp.supabase.co';
 const SUPABASE_ANON_KEY = 'sb_publishable_BYeFDkM7BUsFLoLVzt4hjQ_8OGFnRcB';
 
-const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY);
+/* حارس: إن لم تُحمَّل مكتبة الاتصال (ملف ناقص أو شبكة ضعيفة) نعرض رسالة واضحة بدل صفحة بيضاء */
+if (!window.supabase || typeof window.supabase.createClient !== 'function') {
+  document.body.innerHTML = '<div style="padding:48px 24px;text-align:center;color:#e8edf5;font-family:sans-serif;line-height:2;direction:rtl;"><div style="font-size:42px;">⚠️</div><h2 style="margin:8px 0;">تعذّر تحميل التطبيق</h2><p style="color:#8a97ab;">تحقّق من اتصالك بالإنترنت ثم أعد المحاولة.</p><button type="button" id="btn-lib-retry" style="margin-top:12px;padding:12px 28px;border:none;border-radius:12px;font-size:16px;font-weight:700;background:#16bfad;color:#04252b;cursor:pointer;">إعادة المحاولة</button></div>';
+  const _rb = document.getElementById('btn-lib-retry');
+  if (_rb) _rb.addEventListener('click', () => location.reload());   // الأحداث المضمّنة في النص تمنعها سياسة الأمان، لذلك نربطها هنا
+  throw new Error('SUPABASE_LIB_MISSING');
+}
+/* =========================================================================
+   قاطع الدائرة (Circuit Breaker): حماية الخادم والبطارية عند تعطّل الاتصال
+   • كل طلب إلى الخادم يمرّ من هنا: الفشل = خطأ شبكة أو انتهاء مهلة أو استجابة 5xx (أخطاء 4xx المتوقعة لا تُحسب).
+   • بعد 3 إخفاقات متتالية «ينفتح القاطع»: تتوقف التحديثات الدورية (قائمة الرحلات والإشعارات) ويظهر شريط تنبيه.
+   • بعد دقيقتين (تتضاعف حتى 8 دقائق) تُجرَّب محاولة واحدة: نجاحها يُغلق القاطع ويخفي الشريط، وفشلها يعيد فتحه.
+   • الإجراءات التي يبدأها المستخدم نفسه (حجز، دخول، حفظ...) لا تُحجب أبداً.
+   ========================================================================= */
+const ConnHealth = {
+  cfg: { failures: 3, openMs: 120000, maxOpenMs: 480000, timeoutMs: 30000, uploadTimeoutMs: 90000 },
+  _fails: 0, _openUntil: 0, _level: 0, _banner: null, _lastKey: '', _lastAt: 0,
+  isOpen() { return Date.now() < this._openUntil; },
+  /** هل يُسمح بتحديث دوري الآن؟ بعد انقضاء مدة الفتح تمرّ المحاولة التالية (محاولة فحص) وتحسم النتيجة */
+  allowBackground() { return !this.isOpen(); },
+  success() {
+    if (this._fails || this._openUntil || this._level) {
+      this._fails = 0; this._openUntil = 0; this._level = 0;
+      this._hideBanner();
+    }
+  },
+  /** key = «الطريقة + المسار»: المكتبة تعيد الطلب الفاشل نفسه تلقائياً حتى 3 مرات، وهذه الإعادات تُحسب إخفاقاً واحداً */
+  failure(key) {
+    if (this.isOpen()) return;                                   // أثناء فترة الإيقاف لا نرفع المستوى ولا نعدّ شيئاً
+    const nowMs = Date.now();
+    if (key && key === this._lastKey && nowMs - this._lastAt < 20000) { this._lastAt = nowMs; return; }
+    this._lastKey = key || ''; this._lastAt = nowMs;
+    this._fails += 1;
+    if (this._fails >= this.cfg.failures) {
+      this._level = Math.min(this._level + 1, 4);
+      const dur = Math.min(this.cfg.openMs * Math.pow(2, this._level - 1), this.cfg.maxOpenMs);
+      this._openUntil = Date.now() + dur;
+      this._fails = this.cfg.failures - 1;          // فشل واحد بعد انقضاء المدة يعيد الفتح فوراً
+      this._showBanner();
+      try { if (window.Sentry && window.Sentry.addBreadcrumb) window.Sentry.addBreadcrumb({ category: 'connection', level: 'warning', message: 'circuit open for ' + Math.round(dur / 1000) + 's' }); } catch (e) { /* تجاهل */ }
+    }
+  },
+  /** إعادة التهيئة (عودة الإنترنت أو ضغط «إعادة المحاولة») */
+  reset() { this._fails = 0; this._openUntil = 0; this._level = 0; this._lastKey = ''; this._lastAt = 0; this._hideBanner(); },
+  _showBanner() {
+    if (!document.body) return;
+    if (!this._banner) {
+      const d = document.createElement('div');
+      d.id = 'conn-banner'; d.setAttribute('role', 'status');
+      d.setAttribute('style', 'position:fixed;top:0;left:0;right:0;z-index:9999;padding:calc(env(safe-area-inset-top,0px) + 8px) 12px 8px;background:#7a1f2b;color:#fff;font:700 13px/1.7 Cairo,sans-serif;text-align:center;direction:rtl;box-shadow:0 2px 10px rgba(0,0,0,.35);');
+      d.innerHTML = '<span id="conn-banner-text"></span> <button type="button" id="conn-retry" style="margin-inline-start:8px;padding:3px 12px;border:1px solid rgba(255,255,255,.7);border-radius:999px;background:transparent;color:#fff;font:700 12px Cairo,sans-serif;cursor:pointer;">إعادة المحاولة</button>';
+      document.body.appendChild(d);
+      d.querySelector('#conn-retry').addEventListener('click', () => ConnHealth.retryNow());
+      this._banner = d;
+    }
+    this._banner.querySelector('#conn-banner-text').textContent = (navigator.onLine === false) ? 'لا يوجد اتصال بالإنترنت' : 'تعذّر الاتصال بالخادم — سنعيد المحاولة تلقائياً';
+    this._banner.style.display = '';
+  },
+  _hideBanner() { if (this._banner) this._banner.style.display = 'none'; },
+  /** محاولة فورية: يُصفَّر القاطع ويُحدَّث ما هو ظاهر */
+  retryNow() {
+    this.reset();
+    try { if (typeof refreshTravelerTripsSilently === 'function') Promise.resolve(refreshTravelerTripsSilently()).catch(() => {}); } catch (e) { /* تجاهل */ }
+    try { if (typeof NotifUI !== 'undefined' && NotifUI.refresh) Promise.resolve(NotifUI.refresh()).catch(() => {}); } catch (e) { /* تجاهل */ }
+  },
+};
+window.addEventListener('offline', () => { ConnHealth._fails = ConnHealth.cfg.failures - 1; ConnHealth.failure('offline'); });
+window.addEventListener('online', () => ConnHealth.retryNow());
+
+/** fetch لعميل Supabase: مهلة لكل طلب + تسجيل نجاح/فشل للقاطع (إلغاء المستخدم نفسه لا يُحسب فشلاً) */
+function breakerFetch(input, init) {
+  const url = typeof input === 'string' ? input : ((input && input.url) || '');
+  const key = ((init && init.method) || 'GET') + ' ' + url.split('?')[0];
+  // إعادات المكتبة التلقائية (تحمل X-Retry-Count) لا تُرسَل للخادم أثناء فتح القاطع؛ أما أول محاولة (ومنها إجراءات المستخدم) فتمرّ دائماً
+  if (ConnHealth.isOpen() && init && init.headers) {
+    const h = init.headers;
+    const retried = typeof h.get === 'function' ? h.get('X-Retry-Count') : (h['X-Retry-Count'] || h['x-retry-count']);
+    if (retried) return Promise.reject(new TypeError('Failed to fetch'));
+  }
+  const ctl = new AbortController();
+  const limit = url.indexOf('/storage/v1/') > -1 ? ConnHealth.cfg.uploadTimeoutMs : ConnHealth.cfg.timeoutMs;
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; ctl.abort(); }, limit);
+  const outer = init && init.signal;
+  if (outer) { if (outer.aborted) ctl.abort(); else outer.addEventListener('abort', () => ctl.abort(), { once: true }); }
+  const opts = Object.assign({}, init || {}, { signal: ctl.signal });
+  return fetch(input, opts).then((res) => {
+    clearTimeout(timer);
+    if (res.status >= 500) ConnHealth.failure(key); else ConnHealth.success();
+    return res;
+  }, (err) => {
+    clearTimeout(timer);
+    if (timedOut || !(outer && outer.aborted)) ConnHealth.failure(key);
+    throw err;
+  });
+}
+
+const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_ANON_KEY, { global: { fetch: breakerFetch } });
 
 /* =========================================================================
    عبور إكسبريس — ملف الإعدادات المركزي
@@ -1427,7 +1524,7 @@ function officeWaPhone(o) { return (o && (o.contact_phone || o.phone)) || ''; }
 
 function officeAvatarHtml(o, size) {
   const cls = 'office-avatar' + (size === 'lg' ? ' office-avatar-lg' : '');
-  if (o && o.logo_url) return '<img class="' + cls + '" src="' + esc(o.logo_url) + '" alt="">';
+  if (o && o.logo_url) return '<img class="' + cls + '" src="' + esc(o.logo_url) + '" alt="" loading="lazy" decoding="async">';
   const ch = String((o && o.name) || '؟').trim().charAt(0) || '؟';
   return '<span class="' + cls + ' office-avatar-ph">' + esc(ch) + '</span>';
 }
@@ -1728,7 +1825,7 @@ function drawTravelerTrips() {
     const office = t.office || {};
     return `
     <div class="list-card trip-card${isPromoted(t) ? ' promoted' : ''}">
-      ${tcHeadHtml(office, t.office_name, _ratingsMap[t.office_id], isPromoted(t) ? '<span class="promo-badge">⭐ رحلة مميزة</span>' : '')}
+      ${tcHeadHtml(office, t.office_name, _ratingsMap[t.office_id], (isPromoted(t) ? '<span class="promo-badge">⭐ رحلة مميزة</span>' : '') + sponsorBadgesHtml(t))}
       ${tcRouteHtml(t)}
       ${tcTimesHtml(t)}
       ${tcInfoHtml(t.seats_available, 'مقعد متاح', t.vehicle_type)}
@@ -1866,7 +1963,7 @@ function drawGuestTrips() {
   list.innerHTML = trips.map((t) => {
     const shared = t.id === _guestHighlight;
     const rt = t.rating_count ? { avg: Number(t.rating_avg), count: t.rating_count } : null;
-    const extra = (isPromoted(t) ? '<span class="promo-badge">⭐ مميّزة</span>' : '') + (shared ? '<span class="promo-badge" style="background:rgba(22,191,173,.18);color:var(--teal-300);">🔗 الرحلة المشتركة</span>' : '');
+    const extra = (isPromoted(t) ? '<span class="promo-badge">⭐ مميّزة</span>' : '') + sponsorBadgesHtml(t) + (shared ? '<span class="promo-badge" style="background:rgba(22,191,173,.18);color:var(--teal-300);">🔗 الرحلة المشتركة</span>' : '');
     return `
     <div class="list-card trip-card${isPromoted(t) || shared ? ' promoted' : ''}">
       ${tcHeadHtml(t.office, t.office_name, rt, extra)}
@@ -1940,8 +2037,8 @@ async function refreshTravelerTripsSilently() {
 }
 function startTripsAutoRefresh() {
   if (_tripsRefreshTimer) return;
-  _tripsRefreshTimer = setInterval(refreshTravelerTripsSilently, 45000);
-  document.addEventListener('visibilitychange', () => { if (!document.hidden) refreshTravelerTripsSilently(); });
+  _tripsRefreshTimer = setInterval(() => { if (ConnHealth.allowBackground()) refreshTravelerTripsSilently(); }, 45000);
+  document.addEventListener('visibilitychange', () => { if (!document.hidden && ConnHealth.allowBackground()) refreshTravelerTripsSilently(); });
 }
 
 /* ---- تنبيه المسار: رحلة واحدة → تفاصيلها مباشرة، عدة رحلات → رسالة للبحث في الفهرس ---- */
@@ -2224,7 +2321,13 @@ function starsHtml(rt) {
 /** موثّق: توثيق دائم من المدير (featured) أو توثيق مؤقت ساري (verified_until) */
 function isVerifiedOffice(o) { return !!(o && (o.featured || (o.verified_until && new Date(o.verified_until).getTime() > Date.now()))); }
 function isPinned(t) { return !!(t && t.pinned_until) && new Date(t.pinned_until).getTime() > Date.now(); }
-function verifiedBadgeHtml(o) { return isVerifiedOffice(o) ? '<span class="verified-badge" title="مكتب موثّق">✔ موثّق</span>' : ''; }
+function verifiedBadgeHtml(o) { return isVerifiedOffice(o) ? '<span class="verified-badge" title="موثّق داخل التطبيق (ليس ترخيصاً رسمياً)">✔ موثّق</span>' : ''; }
+/** إفصاح الظهور المدفوع: الرحلة المميّزة أو المثبّتة ظهورها مدفوع أو بنقاط */
+function sponsorBadgesHtml(t) {
+  const pinned = isPinned(t);
+  if (!isPromoted(t) && !pinned) return '';
+  return (pinned ? '<span class="promo-badge">📌 مثبّتة</span>' : '') + '<span class="sponsor-tag">ظهور مدفوع</span>';
+}
 /** توحيد كتابة المدن: المكلا = المكلاء، صنعاء = صنعا، أ/إ/آ = ا، ى = ي، ة = ه (نفس دالة norm_place في قاعدة البيانات) */
 function normPlace(x) {
   return String(x == null ? '' : x).toLowerCase()
@@ -2449,7 +2552,7 @@ function openAdDetail(a) {
 function adsPageTripCardHtml(t, ad) {
   const rt = _ratingsMap[t.office_id] || null;
   return '<div class="list-card trip-card' + (isPromoted(t) ? ' promoted' : '') + '">'
-    + tcHeadHtml(t.office, t.office_name, rt, '<span class="promo-badge">📣 إعلان</span>' + (isPromoted(t) ? '<span class="promo-badge">⭐ رحلة مميزة</span>' : ''))
+    + tcHeadHtml(t.office, t.office_name, rt, '<span class="promo-badge">📣 إعلان</span>' + (isPromoted(t) ? '<span class="promo-badge">⭐ رحلة مميزة</span>' : '') + sponsorBadgesHtml(t))
     + (ad && ad.title ? '<div class="tc-extra"><span class="tc-tag">📣 ' + esc(ad.title) + '</span></div>' : '')
     + tcRouteHtml(t) + tcTimesHtml(t) + tcInfoHtml(t.seats_available, 'مقعد متاح', t.vehicle_type) + tcExtraHtml(t)
     + (t.accepts_parcels ? '<div class="tc-parcels">' + ICONS.box + '<span><b>يستقبل طرود</b>' + (t.parcels_note ? ' — ' + esc(t.parcels_note) : '') + '</span></div>' : '')
@@ -2617,6 +2720,10 @@ function initTravelerScreen() {
   NotifUI.bindBells();
 
   document.getElementById('btn-confirm-booking-whatsapp').addEventListener('click', async () => {
+    const bookBtn = document.getElementById('btn-confirm-booking-whatsapp');
+    if (bookBtn.dataset.busy === '1') return;                 // ضغطة مزدوجة أو إعادة إرسال أثناء المعالجة
+    bookBtn.dataset.busy = '1'; bookBtn.disabled = true; bookBtn.classList.add('loading');
+    try {
     const trip = await UbourDB.getTripById(_bookingTripId);
     if (!trip) return;
     const name = document.getElementById('input-booker-name').value.trim();
@@ -2631,7 +2738,7 @@ function initTravelerScreen() {
       await UbourDB.createBooking({ tripId: trip.id, travelerId: profile.id, travelerName: name, travelerPhone: profile.phone, seats });
     } catch (err) {
       const m = (err && err.message) || '';
-      showToast(m.includes('NOT_ENOUGH_SEATS') ? 'عذراً، لم تعد المقاعد المطلوبة متاحة' : m.includes('TRIP_NOT_ACTIVE') ? 'هذه الرحلة لم تعد متاحة للحجز' : m.includes('TOO_MANY_OPEN_BOOKINGS') ? 'لديك حجوزات مفتوحة كثيرة، أكمل أو ألغِ بعضها أولاً' : m.includes('PHONE_REQUIRED') ? 'رقم هاتفك غير مكتمل في حسابك، تواصل مع الدعم' : 'تعذّر إتمام الحجز، حاول مرة أخرى', 'error');
+      showToast(m.includes('DUPLICATE_PENDING') || m.includes('bookings_one_pending') ? 'لديك طلب قيد الانتظار لهذه الرحلة، انتظر تأكيد المكتب أو ألغِه من «حجوزاتي» أولاً' : m.includes('RATE_LIMITED') ? 'محاولات حجز كثيرة، انتظر قليلاً ثم حاول مجدداً' : m.includes('OWN_TRIP') ? 'لا يمكنك حجز رحلة مكتبك' : m.includes('NOT_ENOUGH_SEATS') ? 'عذراً، لم تعد المقاعد المطلوبة متاحة' : m.includes('TRIP_NOT_ACTIVE') ? 'هذه الرحلة لم تعد متاحة للحجز' : m.includes('TOO_MANY_OPEN_BOOKINGS') ? 'لديك حجوزات مفتوحة كثيرة، أكمل أو ألغِ بعضها أولاً' : m.includes('PHONE_REQUIRED') ? 'رقم هاتفك غير مكتمل في حسابك، تواصل مع الدعم' : 'تعذّر إتمام الحجز، حاول مرة أخرى', 'error');
       closeModals();
       await renderTravelerTrips();
       return;
@@ -2648,7 +2755,10 @@ function initTravelerScreen() {
     closeModals();
     await renderTravelerTrips();
     await renderTravelerBookings();
-    showToast('تم تسجيل حجزك، أكمل التواصل عبر واتساب مع المكتب', 'success');
+    showToast('تم إرسال طلب حجزك، أكمل التواصل مع المكتب عبر واتساب', 'success');
+    } finally {
+      bookBtn.dataset.busy = '0'; bookBtn.disabled = false; bookBtn.classList.remove('loading');
+    }
   });
 }
 
@@ -3082,38 +3192,24 @@ function initOfficeScreen() {
     }
   });
 
-  // اختيار شعار من ملفات الجهاز مباشرة (بدل كتابة رابط) — يُصغَّر تلقائياً
-  // ليبقى حجمه معقولاً قبل حفظه، ويُعرض كمعاينة فورية
-  let _pendingLogoDataUrl = null;
+  // اختيار شعار من ملفات الجهاز مباشرة (بدل كتابة رابط) — يُصغَّر تلقائياً (حتى 256px)
+  // ثم يُرفع إلى مخزن الشعارات عند الحفظ، وتُعرض معاينة فورية الآن
+  let _pendingLogoBlob = null;
   document.getElementById('btn-pick-office-logo').addEventListener('click', () => {
     document.getElementById('input-office-logo-file').click();
   });
-  document.getElementById('input-office-logo-file').addEventListener('change', (e) => {
+  document.getElementById('input-office-logo-file').addEventListener('change', async (e) => {
     const file = e.target.files && e.target.files[0];
     if (!file) return;
     if (!file.type.startsWith('image/')) { showToast('يرجى اختيار ملف صورة', 'error'); return; }
-
-    const reader = new FileReader();
-    reader.onload = (ev) => {
-      const img = new Image();
-      img.onload = () => {
-        const maxDim = 480;
-        let w = img.width, h = img.height;
-        if (w > h && w > maxDim) { h = Math.round(h * maxDim / w); w = maxDim; }
-        else if (h > maxDim) { w = Math.round(w * maxDim / h); h = maxDim; }
-        const canvas = document.createElement('canvas');
-        canvas.width = w; canvas.height = h;
-        canvas.getContext('2d').drawImage(img, 0, 0, w, h);
-        _pendingLogoDataUrl = canvas.toDataURL('image/jpeg', 0.85);
-
-        const preview = document.getElementById('office-logo-preview');
-        preview.src = _pendingLogoDataUrl;
-        preview.classList.remove('hidden');
-        document.getElementById('office-logo-picker-placeholder').classList.add('hidden');
-      };
-      img.src = ev.target.result;
-    };
-    reader.readAsDataURL(file);
+    try {
+      const assets = await fileToLogoAssets(file);
+      _pendingLogoBlob = assets.blob;
+      const preview = document.getElementById('office-logo-preview');
+      preview.src = assets.dataUrl;
+      preview.classList.remove('hidden');
+      document.getElementById('office-logo-picker-placeholder').classList.add('hidden');
+    } catch (err) { showToast('تعذّر قراءة الصورة', 'error'); }
   });
 
   // حفظ اسم/شعار المكتب أو السائق — قابل للتعديل في أي وقت كما طُلب
@@ -3129,11 +3225,11 @@ function initOfficeScreen() {
     if (p1) { const r1 = UbourAuth.detectPhone(p1); if (!r1.valid) { showToast('رقم التواصل الأول غير صحيح (يمني 7xxxxxxxx أو سعودي 05xxxxxxxx)', 'error', 5000); return; } c1 = r1.e164; }
     if (p2) { const r2 = UbourAuth.detectPhone(p2); if (!r2.valid) { showToast('رقم التواصل الثاني غير صحيح (يمني 7xxxxxxxx أو سعودي 05xxxxxxxx)', 'error', 5000); return; } c2 = r2.e164; }
     const patch = { name, address: location || null, contact_phone: c1, contact_phone2: c2 };
-    // ملاحظة هامة: صورة الشعار محفوظة هنا كنص Base64 طويل مباشرة في عمود
-    // logo_url (كما كانت في النسخة التجريبية السابقة). هذا يعمل، لكن الأصح
-    // للإنتاج الحقيقي رفعها كملف إلى Supabase Storage وحفظ رابط قصير فقط —
-    // خطوة تحسين لاحقة، وليست عائقاً أمام عمل الميزة الآن.
-    if (_pendingLogoDataUrl) patch.logo_url = _pendingLogoDataUrl;
+    if (_pendingLogoBlob) {
+      try { patch.logo_url = await uploadLogo(_pendingLogoBlob, office.id); }
+      catch (e) { console.error(e); showToast('تعذّر رفع الشعار، تأكد من الاتصال وحاول مجدداً', 'error'); return; }
+    }
+    const oldLogo = office.logo_url;
     try {
       const updated = await UbourDB.updateOffice(office.id, patch);
       document.getElementById('office-user-name').textContent = name;
@@ -3142,9 +3238,12 @@ function initOfficeScreen() {
       document.getElementById('input-office-edit-phone1').value = updated.contact_phone || '';
       document.getElementById('input-office-edit-phone2').value = updated.contact_phone2 || '';
       _currentProfileCache = updated;
-      _pendingLogoDataUrl = null;
+      _pendingLogoBlob = null;
+      document.getElementById('input-office-logo-file').value = '';   // ليعمل اختيار الملف نفسه مرة أخرى
+      if (patch.logo_url && oldLogo && oldLogo !== patch.logo_url) removeOldLogoFile(oldLogo);   // تنظيف الملف القديم
       showToast('تم حفظ التعديلات', 'success');
     } catch (e) {
+      if (patch.logo_url) removeOldLogoFile(patch.logo_url);   // فشل الحفظ: لا نترك ملفاً يتيماً
       showToast('تعذّر حفظ التعديلات', 'error');
       console.error(e);
     }
@@ -3349,7 +3448,7 @@ async function renderAdminTrips(cached) {
 }
 
 /* ---- إدارة المكاتب: بحث + تجديد مرن + تعديل + حذف ---- */
-let _adminOfficesCache = null, _adminToolsReady = false, _renewCtx = null, _editCtx = null, _deleteCtx = null, _editLogoDataUrl = null;
+let _adminOfficesCache = null, _adminToolsReady = false, _renewCtx = null, _editCtx = null, _deleteCtx = null, _editLogoBlob = null;
 function fmtDMY(d) { const x = new Date(d); return String(x.getDate()).padStart(2, '0') + '/' + String(x.getMonth() + 1).padStart(2, '0') + '/' + x.getFullYear(); }
 function toInputDate(d) { const x = new Date(d); return x.getFullYear() + '-' + String(x.getMonth() + 1).padStart(2, '0') + '-' + String(x.getDate()).padStart(2, '0'); }
 function fmtDMYHM(d) { const x = new Date(d); return fmtDMY(x) + ' ' + String(x.getHours()).padStart(2, '0') + ':' + String(x.getMinutes()).padStart(2, '0'); }
@@ -3382,7 +3481,8 @@ function readUntil(daysEl, dateEl) {
   return (n >= 1 && n <= 365) ? new Date(Date.now() + n * 86400000) : false;
 }
 function openOverlay(id) { closeModals(); document.getElementById(id).classList.add('active'); }
-function fileToLogoDataUrl(file) {
+/** يصغّر صورة الشعار (حتى 256px) ويعيد { blob, dataUrl }: الـ Blob يُرفع إلى مخزن الشعارات، والرابط المضمّن للمعاينة فقط */
+function fileToLogoAssets(file) {
   return new Promise((resolve, reject) => {
     const r = new FileReader();
     r.onerror = reject;
@@ -3390,17 +3490,36 @@ function fileToLogoDataUrl(file) {
       const img = new Image();
       img.onerror = reject;
       img.onload = () => {
-        const maxDim = 480; let w = img.width, hh = img.height;
+        const maxDim = 256; let w = img.width, hh = img.height;
         if (w > hh && w > maxDim) { hh = Math.round(hh * maxDim / w); w = maxDim; }
         else if (hh > maxDim) { w = Math.round(w * maxDim / hh); hh = maxDim; }
         const c = document.createElement('canvas'); c.width = w; c.height = hh;
         c.getContext('2d').drawImage(img, 0, 0, w, hh);
-        resolve(c.toDataURL('image/jpeg', 0.85));
+        const dataUrl = c.toDataURL('image/jpeg', 0.85);
+        c.toBlob((blob) => (blob ? resolve({ blob: blob, dataUrl: dataUrl }) : reject(new Error('LOGO_ENCODE_FAILED'))), 'image/jpeg', 0.85);
       };
       img.src = ev.target.result;
     };
     r.readAsDataURL(file);
   });
+}
+/* شعارات المكاتب تُحفظ كملفات في مخزن Supabase (يخدمها CDN ويخزّنها المتصفح) ويُحفظ في الجدول رابط قصير فقط.
+   الشعارات القديمة المحفوظة كنص مضمّن تبقى تعمل إلى أن يُستبدل شعارها. */
+const LOGO_BUCKET = 'logos';
+const LOGO_URL_MARK = '/storage/v1/object/public/' + LOGO_BUCKET + '/';
+async function uploadLogo(blob, ownerId) {
+  const path = ownerId + '/' + Date.now() + '.jpg';      // اسم فريد لكل رفعة: يُخزَّن سنة كاملة دون خطر نسخة قديمة
+  const { error } = await supabaseClient.storage.from(LOGO_BUCKET).upload(path, blob, { contentType: 'image/jpeg', cacheControl: '31536000', upsert: false });
+  if (error) throw error;
+  return supabaseClient.storage.from(LOGO_BUCKET).getPublicUrl(path).data.publicUrl;
+}
+/** حذف ملف الشعار القديم من المخزن (إن كان رابطاً منه) — محاولة اختيارية لا تُفشل الحفظ */
+async function removeOldLogoFile(oldUrl) {
+  try {
+    const u = String(oldUrl || ''), k = u.indexOf(LOGO_URL_MARK);
+    if (k < 0) return;
+    await supabaseClient.storage.from(LOGO_BUCKET).remove([decodeURIComponent(u.slice(k + LOGO_URL_MARK.length))]);
+  } catch (e) { /* ملف يتيم لا يضر */ }
 }
 
 function initAdminOfficeTools() {
@@ -3449,7 +3568,7 @@ function initAdminOfficeTools() {
     const f = e.target.files && e.target.files[0];
     if (!f) return;
     if (!/^image\//.test(f.type)) { showToast('اختر ملف صورة', 'error'); return; }
-    try { _editLogoDataUrl = await fileToLogoDataUrl(f); $('admin-edit-logo-preview').src = _editLogoDataUrl; $('admin-edit-logo-preview').classList.remove('hidden'); }
+    try { const assets = await fileToLogoAssets(f); _editLogoBlob = assets.blob; $('admin-edit-logo-preview').src = assets.dataUrl; $('admin-edit-logo-preview').classList.remove('hidden'); }
     catch (err) { showToast('تعذّر قراءة الصورة', 'error'); }
   });
   $('btn-admin-edit-save').addEventListener('click', async () => {
@@ -3461,10 +3580,13 @@ function initAdminOfficeTools() {
     if (p1) { const r1 = UbourAuth.detectPhone(p1); if (!r1.valid) { showToast('رقم التواصل الأول غير صحيح', 'error', 5000); return; } c1 = r1.e164; }
     if (p2) { const r2 = UbourAuth.detectPhone(p2); if (!r2.valid) { showToast('رقم التواصل الثاني غير صحيح', 'error', 5000); return; } c2 = r2.e164; }
     const patch = { name, address: $('input-admin-edit-address').value.trim() || null, contact_phone: c1, contact_phone2: c2 };
-    if (_editLogoDataUrl) patch.logo_url = _editLogoDataUrl;
     const btn = $('btn-admin-edit-save'); btn.classList.add('loading'); btn.disabled = true;
     try {
+      if (_editLogoBlob) patch.logo_url = await uploadLogo(_editLogoBlob, ctx.id);
       await UbourDB.updateOffice(ctx.id, patch);
+      if (patch.logo_url && ctx.logo && ctx.logo !== patch.logo_url) removeOldLogoFile(ctx.logo);
+      _editLogoBlob = null;
+      $('input-admin-edit-logo').value = '';
       closeModals();
       showToast('تم حفظ بيانات ' + name, 'success');
       await renderAdminOffices();
@@ -3477,9 +3599,10 @@ function initAdminOfficeTools() {
     const ctx = _deleteCtx; if (!ctx) return;
     const btn = $('btn-office-verify'); btn.classList.add('loading'); btn.disabled = true;
     try {
-      await UbourDB.updateOffice(ctx.id, { featured: !ctx.featured });
+      const revoke = !!(ctx.featured || ctx.tempVerified);
+      await UbourDB.updateOffice(ctx.id, revoke ? { featured: false, verified_until: null } : { featured: true });   // الإلغاء يشمل توثيق النقاط أيضاً
       closeModals();
-      showToast(!ctx.featured ? 'تم توثيق «' + ctx.name + '» ✔' : 'أُلغي توثيق «' + ctx.name + '»', 'success', 5000);
+      showToast(!revoke ? 'تم توثيق «' + ctx.name + '» ✔' : 'أُلغي توثيق «' + ctx.name + '»', 'success', 5000);
       _adminOfficesCache = null;
       await renderAdminOffices();
     } catch (e) { console.error(e); showToast('تعذّر تنفيذ العملية', 'error'); }
@@ -3530,7 +3653,7 @@ function openRenewModal(o) {
 }
 function openEditOfficeModal(o) {
   initAdminOfficeTools();
-  _editCtx = { id: o.id }; _editLogoDataUrl = null;
+  _editCtx = { id: o.id, logo: o.logo_url }; _editLogoBlob = null;
   document.getElementById('input-admin-edit-name').value = o.name || '';
   document.getElementById('input-admin-edit-address').value = o.address || '';
   document.getElementById('input-admin-edit-phone1').value = o.contact_phone || '';
@@ -3542,8 +3665,9 @@ function openEditOfficeModal(o) {
 }
 function openManageOfficeModal(o) {
   initAdminOfficeTools();
-  _deleteCtx = { id: o.id, name: o.name, disabled: !!o.is_disabled, featured: !!o.featured };
-  document.getElementById('btn-office-verify-label').textContent = o.featured ? 'إلغاء توثيق المكتب' : '✔ توثيق المكتب';
+  const tempVerified = !!(o.verified_until && new Date(o.verified_until).getTime() > Date.now());
+  _deleteCtx = { id: o.id, name: o.name, disabled: !!o.is_disabled, featured: !!o.featured, tempVerified: tempVerified };
+  document.getElementById('btn-office-verify-label').textContent = (o.featured || tempVerified) ? 'إلغاء توثيق المكتب' : '✔ توثيق المكتب';
   document.getElementById('manage-office-title').textContent = 'إدارة حساب: ' + o.name;
   document.getElementById('btn-office-disable-label').textContent = o.is_disabled ? 'إعادة تفعيل الحساب' : 'تعطيل الحساب (يمكن التراجع)';
   document.getElementById('delete-office-text').textContent = 'الحذف النهائي يزيل «' + o.name + '» مع حسابه ورحلاته وحجوزاته وتقييماته ورسائله، ولا يمكن التراجع عنه.';
@@ -4334,7 +4458,7 @@ const NotifUI = (() => {
         .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications', filter: 'user_id=eq.' + uid }, (p) => onInsert(p && p.new))
         .subscribe();
     } catch (e) { /* التنبيهات تُحدَّث دورياً */ }
-    timer = setInterval(() => { if (!document.hidden) refresh(); }, 60000);
+    timer = setInterval(() => { if (!document.hidden && ConnHealth.allowBackground()) refresh(); }, 60000);
   }
   function stop() {
     try { if (channel) supabaseClient.removeChannel(channel); } catch (e) { /* تجاهل */ }
@@ -4371,7 +4495,7 @@ const NotifUI = (() => {
       refreshDeviceBox();
     });
   }
-  return { start, stop, bindBells, removePush, _items: () => items };
+  return { start, stop, bindBells, removePush, refresh, _items: () => items };
 })();
 
 
@@ -4585,7 +4709,7 @@ const POINTS_SERVICES = [
   { key: 'highlight', cost: 20, trip: true, title: 'تمييز الرحلة ببرواز فخم', desc: 'برواز ذهبي متوهج وشارة «رحلة مميزة» تجذب المسافرين، ويستمر حتى موعد الرحلة.' },
   { key: 'pin', cost: 30, trip: true, title: 'تثبيت الرحلة في الأعلى', desc: 'تبقى رحلتك في أول القائمة لمدة يومين (أو حتى موعدها إن كان أقرب).' },
   { key: 'notify', cost: 20, trip: true, title: 'إشعار آلي للركاب', desc: 'ينبّه المسافرين الذين فعّلوا تنبيهاً لنفس المسار — مرة واحدة لكل رحلة.' },
-  { key: 'verify', cost: 50, trip: false, title: 'توثيق الحساب', desc: 'شارة «✔ موثّق» بجانب اسمك لمدة 30 يوماً.' }
+  { key: 'verify', cost: 50, trip: false, title: 'توثيق الحساب', desc: 'شارة «✔ موثّق» داخل التطبيق (وليست ترخيصاً رسمياً) لمدة 30 يوماً، تتراكم حتى 90 يوماً كحد أقصى. يلزم ملف مكتمل (الاسم ورقم التواصل) واشتراك ساري.' }
 ];
 const POINTS_KIND_LABELS = {
   referral_reward: 'دعوة مستخدم جديد', trip_completed: 'رحلة مكتملة', review_reward: 'تقييم جديد',
@@ -4718,7 +4842,10 @@ async function renderOfficePoints(office) {
         : '<div class="lc-sub" style="margin-bottom:8px;">لا توجد رحلات قادمة نشطة — أضف رحلة أولاً</div>';
     }
     return '<div class="pts-card pts-svc"><div class="pts-svc-top"><span class="pts-svc-title">' + esc(sv.title) + '</span><span class="pts-cost">' + sv.cost + ' نقطة</span></div>'
-      + '<div class="pts-svc-desc">' + esc(sv.desc) + '</div>' + ctl
+      + '<div class="pts-svc-desc">' + esc(sv.desc) + '</div>'
+      + ((sv.key === 'verify' && _currentProfileCache && _currentProfileCache.verified_until && new Date(_currentProfileCache.verified_until).getTime() > Date.now())
+          ? '<div class="lc-sub" style="margin-bottom:8px;">✔ توثيقك ساري حتى ' + esc(fmtDMYT12(_currentProfileCache.verified_until)) + '</div>' : '')
+      + ctl
       + '<button type="button" class="btn btn-primary" data-redeem="' + sv.key + '"' + ((!can || noTrip) ? ' disabled' : '') + '>استبدال</button>'
       + (!can ? '<div class="pts-low">رصيدك لا يكفي — ينقصك ' + (sv.cost - bal) + ' نقطة</div>' : '') + '</div>';
   }).join('');

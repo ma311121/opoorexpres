@@ -5,12 +5,13 @@
    • الطلبات الخارجية (Supabase وCDN) لا يتدخل فيها نهائياً — لا تُخزَّن بيانات المستخدمين.
    عند أي تحديث للملفات غيّر CACHE_VERSION.
    ========================================================================= */
-const CACHE_VERSION = 'ubour-v5.5.1';
+const CACHE_VERSION = 'ubour-v5.5.3';
 
 const APP_SHELL = [
   './',
   './index.html',
   './app.js',
+  './supabase.min.js',
   './app.css',
   './legal.css',
   './sentry-config.js',
