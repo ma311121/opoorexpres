@@ -1479,3 +1479,14 @@ input.filter-select { appearance: none; -webkit-appearance: none; }
 
 /* إفصاح الظهور المدفوع (رحلة مميّزة أو مثبّتة) */
 .sponsor-tag { display: inline-block; font-size: 10.5px; font-weight: 700; color: var(--text-muted, #8a97ab); border: 1px dashed rgba(138,151,171,.55); border-radius: 999px; padding: 1px 8px; margin-inline-start: 4px; vertical-align: middle; }
+
+/* حذف الحساب */
+.btn-delete-account { margin-top: 10px; color: #ff8a8a; border-color: rgba(255,107,107,.45); }
+.btn-delete-confirm { background: #c0392b; color: #fff; margin-top: 12px; }
+.btn-delete-confirm:disabled { opacity: .45; cursor: not-allowed; }
+
+/* عدّاد أيام الاشتراك بجانب اسم المكتب */
+.sub-chip { display: inline-block; font-size: 11.5px; font-weight: 800; border-radius: 999px; padding: 2px 10px; margin-inline-start: 6px; vertical-align: middle; border: 1px solid transparent; }
+.sub-ok { color: #6fe3b0; background: rgba(46,204,113,.12); border-color: rgba(46,204,113,.4); }
+.sub-warn { color: #ffd479; background: rgba(241,196,15,.12); border-color: rgba(241,196,15,.45); }
+.sub-expired { color: #ff9a9a; background: rgba(231,76,60,.14); border-color: rgba(231,76,60,.5); }

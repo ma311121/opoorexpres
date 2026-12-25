@@ -57,7 +57,7 @@
 
       <!-- تذييل التطبيق - حقوق النشر -->
       <footer class="footer-copyright">
-        <p>جميع الحقوق محفوظة لدى بصمة إلكترونية ٢٠٢٦ © | للتواصل: 771436479</p>
+        <p>جميع الحقوق محفوظة لدى بصمة رقمية ٢٠٢٦ © | للتواصل: 771436479</p>
       </footer>
     </div>
   </section>
@@ -489,6 +489,7 @@
         <div data-download-slot></div>
         <div style="padding: 0 var(--space-5);">
           <button class="btn btn-ghost" id="btn-traveler-logout"><span id="icon-traveler-logout"></span><span class="btn-label">تسجيل الخروج</span></button>
+        <button type="button" class="btn btn-ghost btn-delete-account" data-open-delete-account><span class="btn-label">حذف حسابي</span></button>
         </div>
       </div>
     </div>
@@ -655,6 +656,7 @@
           </button>
           <div data-download-slot="inline"></div>
           <button class="btn btn-ghost" id="btn-office-logout"><span id="icon-office-logout"></span><span class="btn-label">تسجيل الخروج</span></button>
+        <button type="button" class="btn btn-ghost btn-delete-account" data-open-delete-account><span class="btn-label">حذف حسابي</span></button>
         </div>
       </div>
     </div>
@@ -1114,6 +1116,23 @@
       <p style="line-height:1.9; margin:0 0 14px;">توجد عدة رحلات متوفرة لمسارك، يرجى البحث في فهرس الرحلات لاختيار الرحلة والتوقيت المناسب لك للحجز.</p>
       <button class="btn btn-primary" id="btn-route-multi-show">عرض الرحلات على مسارك</button>
       <button class="btn btn-text" data-close-modal style="margin-top:10px;">لاحقاً</button>
+    </div>
+  </div>
+
+  <div class="modal-overlay" id="modal-delete-account">
+    <div class="modal-sheet">
+      <div class="modal-handle"></div>
+      <h3>حذف حسابي نهائياً</h3>
+      <p class="lc-sub" style="line-height:1.9; margin:0 0 8px;">سيُحذف حسابك وبياناتك (الملف الشخصي، والتنبيهات، والنقاط، ورسائل الدعم، واشتراكات الجهاز). يُخفى اسمك ورقمك من الأرشيف، ويبقى تقييمك بلا اسم. <b>لا يمكن التراجع عن الحذف.</b></p>
+      <p class="lc-sub" style="line-height:1.9; margin:0 0 14px;">لا يمكن الحذف أثناء وجود حجوزات قادمة (أو رحلات نشطة للمكتب)؛ ألغِها أو انتظر انتهاءها أولاً.</p>
+      <div class="field">
+        <label for="input-delete-password">اكتب كلمة السر للتأكيد</label>
+        <div class="input-wrap"><input type="password" id="input-delete-password" autocomplete="current-password" maxlength="128" placeholder="••••••••"></div>
+        <div class="field-error" id="error-delete-account"></div>
+      </div>
+      <label class="checkbox-row"><input type="checkbox" id="chk-delete-understand"><span>أفهم أن الحذف نهائي ولا يمكن استرجاع حسابي</span></label>
+      <button class="btn btn-delete-confirm" id="btn-confirm-delete-account" disabled><span class="btn-label">حذف حسابي نهائياً</span></button>
+      <button class="btn btn-text" data-close-modal style="margin-top:10px;">إلغاء</button>
     </div>
   </div>
 

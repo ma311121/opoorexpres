@@ -1900,6 +1900,55 @@ async function renderRouteAlertsList() {
   }));
 }
 function initNewFeatures() {
+  // عدّاد الاشتراك: يُحدَّث عند عودة التطبيق للواجهة (ينقص يومياً)
+  document.addEventListener('visibilitychange', () => {
+    const os = document.getElementById('screen-office');
+    if (!document.hidden && os && os.classList.contains('active')) refreshOfficeProfileChip();
+  });
+  // ---- حذف الحساب (للمسافر والمكتب): نافذة تأكيد + كلمة السر ----
+  const delPw = document.getElementById('input-delete-password'), delChk = document.getElementById('chk-delete-understand');
+  const delBtn = document.getElementById('btn-confirm-delete-account'), delErr = document.getElementById('error-delete-account');
+  if (delPw && delChk && delBtn && delErr) {
+    const syncDel = () => { delBtn.disabled = !(delChk.checked && delPw.value.length >= 1) || delBtn.dataset.busy === '1'; };
+    const showDelErr = (m) => { delErr.textContent = m; delErr.classList.add('show'); };
+    document.querySelectorAll('[data-open-delete-account]').forEach((b) => b.addEventListener('click', () => {
+      delPw.value = ''; delChk.checked = false; delErr.textContent = ''; delErr.classList.remove('show'); syncDel();
+      openOverlay('modal-delete-account');
+    }));
+    delPw.addEventListener('input', syncDel);
+    delChk.addEventListener('change', syncDel);
+    delBtn.addEventListener('click', async () => {
+      if (delBtn.dataset.busy === '1') return;
+      delBtn.dataset.busy = '1'; delBtn.disabled = true; delErr.classList.remove('show');
+      let deleted = false;
+      try {
+        const { error } = await supabaseClient.functions.invoke('delete-account', { body: { password: delPw.value } });
+        if (error) {
+          let info = null;
+          try { info = error.context && typeof error.context.json === 'function' ? await error.context.json() : null; } catch (e) { /* تجاهل */ }
+          const code = info && info.error;
+          showDelErr(code === 'INVALID_PASSWORD' ? 'كلمة السر غير صحيحة'
+            : code === 'BLOCKED' ? ((info && info.message) || 'لا يمكن الحذف الآن بسبب حجوزات أو رحلات جارية')
+            : code === 'RATE_LIMITED' ? 'محاولات كثيرة، حاول بعد قليل'
+            : 'تعذّر الحذف الآن، حاول لاحقاً أو تواصل مع الدعم');
+          return;
+        }
+        deleted = true;
+        delPw.value = '';
+        closeModals();
+        ConnHealth.reset();
+        try { await supabaseClient.auth.signOut({ scope: 'local' }); } catch (e) { /* الحساب حُذف أصلاً */ }
+        try { localStorage.clear(); } catch (e) { /* تجاهل */ }
+        showToast('تم حذف حسابك وبياناتك نهائياً', 'success', 5000);
+        setTimeout(() => { window.location.replace('./'); }, 1800);
+      } catch (e) {
+        showDelErr('تعذّر الحذف الآن، تحقق من الاتصال وحاول مجدداً');
+      } finally {
+        delBtn.dataset.busy = '0';
+        if (!deleted) syncDel();
+      }
+    });
+  }
   const multiBtn = document.getElementById('btn-route-multi-show');
   if (multiBtn) multiBtn.addEventListener('click', () => {
     const c = _routeMultiCtx; closeModals();
@@ -2322,6 +2371,32 @@ function starsHtml(rt) {
 function isVerifiedOffice(o) { return !!(o && (o.featured || (o.verified_until && new Date(o.verified_until).getTime() > Date.now()))); }
 function isPinned(t) { return !!(t && t.pinned_until) && new Date(t.pinned_until).getTime() > Date.now(); }
 function verifiedBadgeHtml(o) { return isVerifiedOffice(o) ? '<span class="verified-badge" title="موثّق داخل التطبيق (ليس ترخيصاً رسمياً)">✔ موثّق</span>' : ''; }
+/** عدّاد أيام الاشتراك بجانب اسم المكتب: يزيد عند التجديد وينقص يومياً (الأخضر أكثر من 7، الأصفر 1–7، الأحمر منتهٍ) */
+function subscriptionDaysLeft(expiry) {
+  if (!expiry) return null;
+  const ms = new Date(expiry).getTime() - Date.now();
+  return ms <= 0 ? 0 : Math.ceil(ms / 86400000);
+}
+function subscriptionChipHtml(o) {
+  const d = subscriptionDaysLeft(o && o.subscription_expiry);
+  if (d === null) return '';
+  const cls = d === 0 ? 'sub-expired' : (d <= 7 ? 'sub-warn' : 'sub-ok');
+  const txt = d === 0 ? 'الاشتراك منتهٍ' : d === 1 ? 'يوم واحد' : d === 2 ? 'يومان' : d <= 10 ? d + ' أيام' : d + ' يوماً';
+  const title = (d === 0 ? 'انتهى الاشتراك في ' : 'ينتهي الاشتراك في ') + new Date(o.subscription_expiry).toLocaleDateString('en-GB');
+  return ' <span class="sub-chip ' + cls + '" title="' + esc(title) + '">🗓 ' + esc(txt) + '</span>';
+}
+/** يحدّث اسم المكتب وشارتي التوثيق والاشتراك من الخادم (عند التجديد أو عودة التطبيق للواجهة) */
+async function refreshOfficeProfileChip() {
+  const el = document.getElementById('office-user-name');
+  if (!el) return;
+  try {
+    const p = await UbourDB.getCurrentProfile();
+    if (p && p.role === 'office') {
+      _currentProfileCache = p;
+      el.innerHTML = esc(p.name) + (isVerifiedOffice(p) ? ' ' + verifiedBadgeHtml(p) : '') + subscriptionChipHtml(p);
+    }
+  } catch (e) { /* تجاهل */ }
+}
 /** إفصاح الظهور المدفوع: الرحلة المميّزة أو المثبّتة ظهورها مدفوع أو بنقاط */
 function sponsorBadgesHtml(t) {
   const pinned = isPinned(t);
@@ -2773,7 +2848,7 @@ async function renderOfficeScreen() {
   NotifUI.start(office.id);
   renderOfficeStats(office);
 
-  document.getElementById('office-user-name').innerHTML = esc(office.name) + (office.featured ? ' <span class="verified-badge">✔ موثّق</span>' : '');
+  document.getElementById('office-user-name').innerHTML = esc(office.name) + (isVerifiedOffice(office) ? ' ' + verifiedBadgeHtml(office) : '') + subscriptionChipHtml(office);
   document.getElementById('office-profile-phone').textContent = office.phone;
   document.getElementById('office-profile-address').textContent = office.address || '—';
   const days = UbourDB.daysRemaining(office);
@@ -4332,7 +4407,7 @@ async function renderOfficeStats(office) {
 
 /* ---- التنبيهات داخل التطبيق (Realtime) ---- */
 const NotifUI = (() => {
-  const OFFICE_KINDS = ['booking_new', 'booking_cancelled_by_traveler', 'traveler_ready', 'trip_full'];
+  const OFFICE_KINDS = ['booking_new', 'booking_cancelled_by_traveler', 'traveler_ready', 'trip_full', 'subscription_reminder', 'subscription_extended'];
   let channel = null, userId = null, items = [], timer = null, bound = false;
   const unreadCount = () => items.filter((n) => !n.read_at).length;
 
@@ -4421,6 +4496,7 @@ const NotifUI = (() => {
   function onInsert(n) {
     if (!n || items.some((x) => x.id === n.id)) return;
     items.unshift(n); renderBadge();
+    if (n.kind === 'subscription_extended') refreshOfficeProfileChip();   // تجديد الاشتراك: يتحدث العدّاد فوراً
     try { if (/^booking_(confirmed|rejected|cancelled_by_office)$/.test(String(n.kind)) && document.getElementById('screen-traveler').classList.contains('active')) renderTravelerBookings(); } catch (e) { /* تجاهل */ }
     showToast(n.title + (n.body ? ' — ' + String(n.body).split('\n')[0] : ''), 'info', 6000);
     deviceNotify(n);
